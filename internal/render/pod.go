@@ -52,19 +52,19 @@ const (
 )
 
 var defaultPodHeader = model1.Header{
-	model1.HeaderColumn{Name: "NAMESPACE"},
-	model1.HeaderColumn{Name: "NAME"},
-	model1.HeaderColumn{Name: "VS", Attrs: model1.Attrs{VS: true}},
+	model1.HeaderColumn{Name: colNamespace},
+	model1.HeaderColumn{Name: colName},
+	model1.HeaderColumn{Name: colVS, Attrs: model1.Attrs{VS: true}},
 	model1.HeaderColumn{Name: "PF"},
-	model1.HeaderColumn{Name: "READY"},
-	model1.HeaderColumn{Name: "STATUS"},
+	model1.HeaderColumn{Name: colReady},
+	model1.HeaderColumn{Name: colStatus},
 	model1.HeaderColumn{Name: "RESTARTS", Attrs: model1.Attrs{Align: tview.AlignRight}},
 	model1.HeaderColumn{Name: "LAST RESTART", Attrs: model1.Attrs{Align: tview.AlignRight, Time: true, Wide: true}},
-	model1.HeaderColumn{Name: "CPU", Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
+	model1.HeaderColumn{Name: colCPU, Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
 	model1.HeaderColumn{Name: "CPU/RL", Attrs: model1.Attrs{Align: tview.AlignRight, Wide: true}},
 	model1.HeaderColumn{Name: "%CPU/R", Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
 	model1.HeaderColumn{Name: "%CPU/L", Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
-	model1.HeaderColumn{Name: "MEM", Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
+	model1.HeaderColumn{Name: colMEM, Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
 	model1.HeaderColumn{Name: "MEM/RL", Attrs: model1.Attrs{Align: tview.AlignRight, Wide: true}},
 	model1.HeaderColumn{Name: "%MEM/R", Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
 	model1.HeaderColumn{Name: "%MEM/L", Attrs: model1.Attrs{Align: tview.AlignRight, MX: true}},
@@ -75,9 +75,9 @@ var defaultPodHeader = model1.Header{
 	model1.HeaderColumn{Name: "NOMINATED NODE", Attrs: model1.Attrs{Wide: true}},
 	model1.HeaderColumn{Name: "READINESS GATES", Attrs: model1.Attrs{Wide: true}},
 	model1.HeaderColumn{Name: "QOS", Attrs: model1.Attrs{Wide: true}},
-	model1.HeaderColumn{Name: "LABELS", Attrs: model1.Attrs{Wide: true}},
-	model1.HeaderColumn{Name: "VALID", Attrs: model1.Attrs{Wide: true}},
-	model1.HeaderColumn{Name: "AGE", Attrs: model1.Attrs{Time: true}},
+	model1.HeaderColumn{Name: colLabels, Attrs: model1.Attrs{Wide: true}},
+	model1.HeaderColumn{Name: colValid, Attrs: model1.Attrs{Wide: true}},
+	model1.HeaderColumn{Name: colAge, Attrs: model1.Attrs{Time: true}},
 }
 
 // Pod renders a K8s Pod to screen.
@@ -103,7 +103,7 @@ func (*Pod) ColorerFunc() model1.ColorerFunc {
 		}
 		status := strings.TrimSpace(re.Row.Fields[idx])
 		switch status {
-		case Pending, ContainerCreating:
+		case Pending, ContainerCreating, v1.PodReasonSchedulingGated:
 			c = model1.PendingColor
 		case PodInitializing:
 			c = model1.AddColor
@@ -141,12 +141,9 @@ func (p *Pod) Render(o any, _ string, row *model1.Row) error {
 		return nil
 	}
 	cols, err := p.specs.realize(pwm.Raw.DeepCopy(), defaultPodHeader, row)
-	if err != nil {
-		return err
-	}
 	cols.hydrateRow(row)
 
-	return nil
+	return err
 }
 
 func (p *Pod) defaultRow(pwm *PodWithMetrics, row *model1.Row) error {
@@ -162,9 +159,9 @@ func (p *Pod) defaultRow(pwm *PodWithMetrics, row *model1.Row) error {
 	dt := pwm.Raw.GetDeletionTimestamp()
 	cReady, _, cRestarts, lastRestart := p.ContainerStats(st.ContainerStatuses)
 
-	iReady, iTerminated, iRestarts := p.initContainerStats(spec.InitContainers, st.InitContainerStatuses)
+	iReady, iTotal, iRestarts := p.initContainerStats(spec.InitContainers, st.InitContainerStatuses)
 	cReady += iReady
-	allCounts := len(spec.Containers) + iTerminated
+	allCounts := len(spec.Containers) + iTotal
 	rgr, rgt := p.readinessGateStats(spec, &st)
 	ready := hasPodReadyCondition(st.Conditions)
 
@@ -197,7 +194,7 @@ func (p *Pod) defaultRow(pwm *PodWithMetrics, row *model1.Row) error {
 		client.ToPercentageStr(c.mem, r.lmem),
 		toMc(r.gpu) + ":" + toMc(r.lgpu),
 		na(st.PodIP),
-		na(spec.NodeName),
+		na(PodNodeName(spec)),
 		na(spec.ServiceAccountName),
 		asNominated(st.NominatedNodeName),
 		asReadinessGate(spec, &st),
@@ -206,6 +203,7 @@ func (p *Pod) defaultRow(pwm *PodWithMetrics, row *model1.Row) error {
 		AsStatus(p.diagnose(phase, cReady, allCounts, ready, rgr, rgt)),
 		ToAge(pwm.Raw.GetCreationTimestamp()),
 	}
+	stashAge(row, pwm.Raw.GetCreationTimestamp())
 
 	return nil
 }
@@ -426,18 +424,20 @@ func (*Pod) ContainerStats(cc []v1.ContainerStatus) (readyCnt, terminatedCnt, re
 }
 
 func (*Pod) initContainerStats(cc []v1.Container, cos []v1.ContainerStatus) (ready, total, restart int) {
-	containerByName := make(map[string]*v1.Container, len(cc))
+	mm := make(map[string]v1.Container, len(cc))
 	for i := range cc {
-		containerByName[cc[i].Name] = &cc[i]
+		mm[cc[i].Name] = cc[i]
 	}
+
 	for i := range cos {
-		c, ok := containerByName[cos[i].Name]
+		c, ok := mm[cos[i].Name]
 		if !ok {
 			continue
 		}
 		if !isSideCarContainer(c.RestartPolicy) {
 			continue
 		}
+
 		total++
 		if cos[i].Ready {
 			ready++
@@ -469,6 +469,12 @@ func (p *Pod) Phase(dt *metav1.Time, spec *v1.PodSpec, st *v1.PodStatus) string 
 			return "Unknown"
 		}
 		status = st.Reason
+	}
+	for _, c := range st.Conditions {
+		if c.Type == v1.PodScheduled && c.Reason == v1.PodReasonSchedulingGated {
+			status = v1.PodReasonSchedulingGated
+			break
+		}
 	}
 
 	status, ok := p.initContainerPhase(spec, st, status)
@@ -537,6 +543,10 @@ func checkInitContainerStatus(cs *v1.ContainerStatus, count, initCount int, rest
 		if cs.State.Terminated.ExitCode == 0 {
 			return ""
 		}
+		// Sidecar containers are expected to be terminated when the pod completes.
+		if restartable {
+			return ""
+		}
 		if cs.State.Terminated.Reason != "" {
 			return "Init:" + cs.State.Terminated.Reason
 		}
@@ -545,9 +555,9 @@ func checkInitContainerStatus(cs *v1.ContainerStatus, count, initCount int, rest
 		}
 		return "Init:ExitCode:" + strconv.Itoa(int(cs.State.Terminated.ExitCode))
 	case restartable && cs.Started != nil && *cs.Started:
-		if cs.Ready {
-			return ""
-		}
+		// A started sidecar no longer blocks initialization, even while it is
+		// not ready yet (kubectl reports the pod the same way).
+		return ""
 	case cs.State.Waiting != nil && cs.State.Waiting.Reason != "" && cs.State.Waiting.Reason != "PodInitializing":
 		return "Init:" + cs.State.Waiting.Reason
 	}
@@ -568,31 +578,9 @@ func PodStatus(pod *v1.Pod) string {
 		}
 	}
 
-	var initializing bool
-	for i := range pod.Status.InitContainerStatuses {
-		container := pod.Status.InitContainerStatuses[i]
-		switch {
-		case container.State.Terminated != nil && container.State.Terminated.ExitCode == 0:
-			continue
-		case container.State.Terminated != nil:
-			if container.State.Terminated.Reason == "" {
-				if container.State.Terminated.Signal != 0 {
-					reason = fmt.Sprintf("Init:Signal:%d", container.State.Terminated.Signal)
-				} else {
-					reason = fmt.Sprintf("Init:ExitCode:%d", container.State.Terminated.ExitCode)
-				}
-			} else {
-				reason = "Init:" + container.State.Terminated.Reason
-			}
-			initializing = true
-		case container.State.Waiting != nil && container.State.Waiting.Reason != "" && container.State.Waiting.Reason != "PodInitializing":
-			reason = "Init:" + container.State.Waiting.Reason
-			initializing = true
-		default:
-			reason = fmt.Sprintf("Init:%d/%d", i, len(pod.Spec.InitContainers))
-			initializing = true
-		}
-		break
+	initializing, initReason := initContainerStatus(pod)
+	if initializing {
+		reason = initReason
 	}
 	if !initializing {
 		var hasRunning bool
@@ -642,6 +630,43 @@ func hasPodReadyCondition(conditions []v1.PodCondition) bool {
 	return false
 }
 
+func initContainerStatus(pod *v1.Pod) (initializing bool, reason string) {
+	sidecars := make(map[string]bool)
+	for i := range pod.Spec.InitContainers {
+		if isSideCarContainer(pod.Spec.InitContainers[i].RestartPolicy) {
+			sidecars[pod.Spec.InitContainers[i].Name] = true
+		}
+	}
+
+	for i := range pod.Status.InitContainerStatuses {
+		container := pod.Status.InitContainerStatuses[i]
+		switch {
+		case container.State.Terminated != nil && container.State.Terminated.ExitCode == 0:
+			continue
+		case container.State.Terminated != nil && sidecars[container.Name]:
+			// Sidecar containers are expected to be terminated when the pod completes.
+			continue
+		case container.State.Terminated != nil:
+			if container.State.Terminated.Reason == "" {
+				if container.State.Terminated.Signal != 0 {
+					return true, fmt.Sprintf("Init:Signal:%d", container.State.Terminated.Signal)
+				}
+				return true, fmt.Sprintf("Init:ExitCode:%d", container.State.Terminated.ExitCode)
+			}
+			return true, "Init:" + container.State.Terminated.Reason
+		case container.State.Waiting != nil && container.State.Waiting.Reason != "" && container.State.Waiting.Reason != "PodInitializing":
+			return true, "Init:" + container.State.Waiting.Reason
+		default:
+			if sidecars[container.Name] {
+				continue
+			}
+			return true, fmt.Sprintf("Init:%d/%d", i, len(pod.Spec.InitContainers))
+		}
+	}
+
+	return false, ""
+}
+
 func isSideCarContainer(p *v1.ContainerRestartPolicy) bool {
 	return p != nil && *p == v1.ContainerRestartPolicyAlways
 }
@@ -655,4 +680,38 @@ func filterSidecarCO(cc []v1.Container) []v1.Container {
 	}
 
 	return rcc
+}
+
+// PodNodeName returns the node a pod is bound to or, when the pod is not scheduled yet,
+// the node it is pinned to via a metadata.name node affinity (e.g. DaemonSet pods).
+// Node selector terms are ORed, so a pod is only pinned when every term names the same node.
+func PodNodeName(spec *v1.PodSpec) string {
+	if spec.NodeName != "" {
+		return spec.NodeName
+	}
+	if spec.Affinity == nil || spec.Affinity.NodeAffinity == nil {
+		return ""
+	}
+	req := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	if req == nil || len(req.NodeSelectorTerms) == 0 {
+		return ""
+	}
+	var node string
+	for _, term := range req.NodeSelectorTerms {
+		n := termNodeName(term)
+		if n == "" || (node != "" && n != node) {
+			return ""
+		}
+		node = n
+	}
+	return node
+}
+
+func termNodeName(term v1.NodeSelectorTerm) string {
+	for _, f := range term.MatchFields {
+		if f.Key == "metadata.name" && f.Operator == v1.NodeSelectorOpIn && len(f.Values) == 1 {
+			return f.Values[0]
+		}
+	}
+	return ""
 }
